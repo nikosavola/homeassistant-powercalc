@@ -1,5 +1,4 @@
 from collections import deque
-import statistics
 
 
 class OutlierFilter:
@@ -31,7 +30,11 @@ class OutlierFilter:
         if len(self._values) < self._min_samples:
             return False
 
-        median = statistics.median(self._values)
+        # Sort the window once and reuse it for both median computations below,
+        # instead of letting `statistics.median` re-sort (and re-dispatch through
+        # its generic type-handling) a fresh copy of the data on every call.
+        sorted_values = sorted(self._values)
+        median = self._median_of_sorted(sorted_values)
 
         # 1) Always allow downward transitions (light turning OFF)
         if value <= median:
@@ -43,14 +46,28 @@ class OutlierFilter:
             return False
 
         # 3) For larger jumps, use proper outlier detection (MAD)
-        abs_devs = [abs(x - median) for x in self._values]
-        mad = statistics.median(abs_devs) or 0
+        abs_devs = sorted(abs(x - median) for x in sorted_values)
+        mad = self._median_of_sorted(abs_devs) or 0
 
         if mad == 0:
             return False  # pragma: no cover
 
         z = 0.6745 * (value - median) / mad
         return abs(z) > self._max_z_score
+
+    @staticmethod
+    def _median_of_sorted(sorted_data: list[float]) -> float:
+        """Compute the median of an already-sorted sequence.
+
+        Mirrors `statistics.median`'s formula exactly (same even/odd-length
+        averaging) so behavior is unchanged, without re-sorting the data or
+        going through `statistics`'s generic type dispatch.
+        """
+        n = len(sorted_data)
+        mid = n // 2
+        if n % 2:
+            return sorted_data[mid]
+        return (sorted_data[mid - 1] + sorted_data[mid]) / 2
 
     def accept(self, value: float) -> bool:
         """Return True if value should be accepted (not an outlier).
