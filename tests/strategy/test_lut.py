@@ -19,7 +19,9 @@ from custom_components.powercalc.common import SourceEntity
 from custom_components.powercalc.const import CONF_MANUFACTURER, CONF_MODEL, CalculationStrategy
 from custom_components.powercalc.errors import StrategyConfigurationError
 from custom_components.powercalc.power_profile.library import ModelInfo, ProfileLibrary
+from custom_components.powercalc.power_profile.power_profile import PowerProfile
 from custom_components.powercalc.strategy.factory import PowerCalculatorStrategyFactory
+from custom_components.powercalc.strategy.lut import LookupMode, LutRegistry
 from custom_components.powercalc.strategy.strategy_interface import (
     PowerCalculationStrategyInterface,
 )
@@ -131,6 +133,64 @@ async def test_effect_lut(hass: HomeAssistant, effect: str, brightness: int, exp
         ),
         expected_power=expected_power,
     )
+
+
+async def test_color_temp_lut_precomputes_sorted_keys(hass: HomeAssistant) -> None:
+    """
+    Test that the color-temp LUT entry pre-computes sorted keys for the
+    outer brightness table and the nested color-temp sub-tables at load
+    time, instead of re-sorting them on every lookup.
+    """
+    power_profile = await _get_power_profile(hass, "signify", "LCT010")
+    registry = LutRegistry(hass)
+
+    entry = await registry.get_lookup_entry(power_profile, LookupMode.COLOR_TEMP)
+
+    assert entry.sorted_keys
+    assert entry.sorted_keys == sorted(entry.table.keys())
+
+    assert entry.nested_sorted_keys
+    for ct_table in entry.table.values():
+        assert entry.nested_sorted_keys[id(ct_table)] == sorted(ct_table.keys())
+
+
+async def test_hs_lut_precomputes_sorted_keys(hass: HomeAssistant) -> None:
+    """
+    Test that the HS LUT entry pre-computes sorted keys for the outer
+    brightness table and both nested (hue and saturation) sub-tables at
+    load time, instead of re-sorting them on every lookup.
+    """
+    power_profile = await _get_power_profile(hass, "signify", "LCT010")
+    registry = LutRegistry(hass)
+
+    entry = await registry.get_lookup_entry(power_profile, LookupMode.HS)
+
+    assert entry.sorted_keys
+    assert entry.sorted_keys == sorted(entry.table.keys())
+
+    assert entry.nested_sorted_keys
+    for hue_table in entry.table.values():
+        assert entry.nested_sorted_keys[id(hue_table)] == sorted(hue_table.keys())
+        for sat_table in hue_table.values():
+            assert entry.nested_sorted_keys[id(sat_table)] == sorted(sat_table.keys())
+
+
+async def test_effect_lut_precomputes_sorted_keys(hass: HomeAssistant) -> None:
+    """Test that the effect LUT entry pre-computes sorted brightness keys per effect at load time."""
+    power_profile = await _get_power_profile(
+        hass,
+        "test",
+        "test",
+        custom_profile_dir=get_test_profile_dir("lut_effect"),
+    )
+    registry = LutRegistry(hass)
+
+    entry = await registry.get_effect_entry(power_profile)
+
+    assert entry.sorted_keys
+    assert entry.sorted_keys.keys() == entry.table.keys()
+    for effect_name, bri_table in entry.table.items():
+        assert entry.sorted_keys[effect_name] == sorted(bri_table.keys())
 
 
 async def test_color_mode_white(hass: HomeAssistant) -> None:
@@ -468,16 +528,25 @@ async def _create_lut_strategy(
     if not source_entity:
         source_entity = create_source_entity(LIGHT_DOMAIN)
     strategy_factory = PowerCalculatorStrategyFactory(hass)
-    library = await ProfileLibrary.factory(hass)
-    power_profile = await library.get_profile(
-        ModelInfo(manufacturer, model),
-        custom_directory=custom_profile_dir,
-    )
+    power_profile = await _get_power_profile(hass, manufacturer, model, custom_profile_dir)
     return await strategy_factory.create(
         config={},
         strategy=CalculationStrategy.LUT,
         power_profile=power_profile,
         source_entity=source_entity,
+    )
+
+
+async def _get_power_profile(
+    hass: HomeAssistant,
+    manufacturer: str,
+    model: str,
+    custom_profile_dir: str | None = None,
+) -> PowerProfile:
+    library = await ProfileLibrary.factory(hass)
+    return await library.get_profile(
+        ModelInfo(manufacturer, model),
+        custom_directory=custom_profile_dir,
     )
 
 

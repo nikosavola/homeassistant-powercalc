@@ -60,6 +60,10 @@ class _LutEntry:
 
     table: LookupDictType
     sorted_keys: list[int]
+    # Pre-sorted key lists for nested dictionaries (color-temp and hue/saturation
+    # sub-tables), keyed by id() of the nested dict. Populated once at load time
+    # so `get_nearest` never has to re-sort on every lookup.
+    nested_sorted_keys: dict[int, list[int]]
 
 
 @dataclass
@@ -67,6 +71,8 @@ class _EffectEntry:
     """Holds an effect lookup table (str → {brightness: power})."""
 
     table: EffectTableType
+    # Pre-sorted brightness key list per effect name, computed once at load time.
+    sorted_keys: dict[str, list[int]]
 
 
 # manufacturer, model, lookup mode, sub profile
@@ -152,7 +158,28 @@ class LutRegistry:
 
         _LOGGER.debug("LUT file loaded: %d lines", line_count)
         table = cast(LookupDictType, raw)
-        return _LutEntry(table=table, sorted_keys=sorted(table.keys()))
+        nested_sorted_keys = cls._build_nested_sorted_keys(raw, lookup_mode)
+        return _LutEntry(table=table, sorted_keys=sorted(table.keys()), nested_sorted_keys=nested_sorted_keys)
+
+    @staticmethod
+    def _build_nested_sorted_keys(raw: dict[int, Any], lookup_mode: LookupMode) -> dict[int, list[int]]:
+        """Pre-compute sorted key lists for the nested color-temp/hue/sat dicts.
+
+        Keyed by id() of the nested dict, so `get_nearest` can look up the
+        pre-sorted keys for whichever nested dict it was handed, without
+        re-sorting on every lookup. The brightness-only table has no nested
+        dicts, so this is empty in that case.
+        """
+        nested_sorted_keys: dict[int, list[int]] = {}
+        if lookup_mode == LookupMode.COLOR_TEMP:
+            for ct_dict in raw.values():
+                nested_sorted_keys[id(ct_dict)] = sorted(ct_dict.keys())
+        elif lookup_mode == LookupMode.HS:
+            for hue_dict in raw.values():
+                nested_sorted_keys[id(hue_dict)] = sorted(hue_dict.keys())
+                for sat_dict in hue_dict.values():
+                    nested_sorted_keys[id(sat_dict)] = sorted(sat_dict.keys())
+        return nested_sorted_keys
 
     @classmethod
     def _load_effect_entry(cls, power_profile: PowerProfile) -> _EffectEntry:
@@ -171,7 +198,8 @@ class LutRegistry:
                 line_count += 1
 
         _LOGGER.debug("Effect LUT file loaded: %d lines", line_count)
-        return _EffectEntry(table=raw)
+        sorted_keys = {effect_name: sorted(bri_table.keys()) for effect_name, bri_table in raw.items()}
+        return _EffectEntry(table=raw, sorted_keys=sorted_keys)
 
     @staticmethod
     def get_lut_file(power_profile: PowerProfile, lookup_mode: LookupMode) -> TextIO:
@@ -279,7 +307,7 @@ class LutStrategy(PowerCalculationStrategyInterface):
             _LOGGER.warning('%s: Effect "%s" not found in LUT', entity_state.entity_id, effect)
             return None
 
-        sorted_keys = sorted(effect_table.keys())
+        sorted_keys = effect_entry.sorted_keys[effect]
         return Decimal(self._interpolate(effect_table, sorted_keys, brightness))
 
     def create_light_setting(
@@ -383,23 +411,24 @@ class LutStrategy(PowerCalculationStrategyInterface):
 
         # Exact brightness match — skip interpolation entirely.
         if brightness in lookup_table:
-            return self.lookup_power_for_brightness(lookup_table[brightness], light_setting)
+            return self.lookup_power_for_brightness(lut_entry, lookup_table[brightness], light_setting)
 
         i = bisect_left(lut_entry.sorted_keys, brightness)
 
         if i == 0:
-            return self.lookup_power_for_brightness(lookup_table[sorted_keys[0]], light_setting)
+            return self.lookup_power_for_brightness(lut_entry, lookup_table[sorted_keys[0]], light_setting)
         if i >= len(sorted_keys):
-            return self.lookup_power_for_brightness(lookup_table[sorted_keys[-1]], light_setting)
+            return self.lookup_power_for_brightness(lut_entry, lookup_table[sorted_keys[-1]], light_setting)
 
         b0 = sorted_keys[i - 1]
         b1 = sorted_keys[i]
-        p0 = self.lookup_power_for_brightness(lookup_table[b0], light_setting)
-        p1 = self.lookup_power_for_brightness(lookup_table[b1], light_setting)
+        p0 = self.lookup_power_for_brightness(lut_entry, lookup_table[b0], light_setting)
+        p1 = self.lookup_power_for_brightness(lut_entry, lookup_table[b1], light_setting)
         return p0 + (p1 - p0) * ((brightness - b0) / (b1 - b0))
 
     def lookup_power_for_brightness(
         self,
+        lut_entry: _LutEntry,
         lut_value: LookupDictValue,
         light_setting: LightSetting,
     ) -> float:
@@ -407,15 +436,16 @@ class LutStrategy(PowerCalculationStrategyInterface):
             return lut_value
 
         if light_setting.color_mode == ColorMode.COLOR_TEMP:
-            return self.get_nearest(lut_value, light_setting.color_temp or 0)  # type: ignore
+            return self.get_nearest(lut_entry, lut_value, light_setting.color_temp or 0)  # type: ignore
 
         # HS path — outer dict is hue → {saturation → power}
         hs_table = cast(HsLutValue, lut_value)
-        sat_values = self.get_nearest(hs_table, light_setting.hue or 0)
-        return self.get_nearest(sat_values, light_setting.saturation or 0)
+        sat_values = self.get_nearest(lut_entry, hs_table, light_setting.hue or 0)
+        return self.get_nearest(lut_entry, sat_values, light_setting.saturation or 0)
 
     def get_nearest[NearestT: (float, dict[int, float])](
         self,
+        lut_entry: _LutEntry,
         lookup_dict: dict[int, NearestT],
         search_key: int,
     ) -> NearestT:
@@ -423,7 +453,8 @@ class LutStrategy(PowerCalculationStrategyInterface):
         value = lookup_dict.get(search_key)
         if value is not None:
             return value
-        nearest = self._nearest_key(sorted(lookup_dict.keys()), search_key)
+        sorted_keys = lut_entry.nested_sorted_keys[id(lookup_dict)]
+        nearest = self._nearest_key(sorted_keys, search_key)
         return lookup_dict[nearest]
 
     async def validate_config(self) -> None:
