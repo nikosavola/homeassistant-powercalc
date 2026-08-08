@@ -851,6 +851,7 @@ class VirtualPowerSensor(PowerSensor, SensorEntity):
             self._sleep_power_timer = None
         if isinstance(self._strategy_instance, PlaybookStrategy):
             await self._strategy_instance.stop_playbook()
+        self._clear_standby_power()
         await super().async_will_remove_from_hass()
 
     async def async_switch_sub_profile(self, profile: str) -> None:

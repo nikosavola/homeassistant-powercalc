@@ -68,6 +68,7 @@ from custom_components.powercalc.const import (
     CONF_SLEEP_POWER,
     CONF_STANDBY_POWER,
     CONF_UNAVAILABLE_POWER,
+    DATA_STANDBY_POWER_SENSORS,
     DOMAIN,
     DUMMY_ENTITY_ID,
     SERVICE_SWITCH_SUB_PROFILE,
@@ -614,6 +615,35 @@ async def test_unload_entry_cancels_pending_sleep_power_timer(hass: HomeAssistan
     await async_advance_time(hass, 25, block=False)
 
     assert_entity_state(hass, "sensor.test_power", STATE_UNAVAILABLE)
+
+
+async def test_standby_power_entry_is_cleared_when_entity_removed(hass: HomeAssistant) -> None:
+    """
+    When a power sensor is removed while its source entity is in standby,
+    the entry it tracked in the shared standby power dict must be cleaned up too.
+    Otherwise it stays orphaned forever in `hass.data[DOMAIN][DATA_STANDBY_POWER_SENSORS]`.
+    """
+    entry = await create_mock_config_entry(
+        hass,
+        {
+            CONF_SENSOR_TYPE: SensorType.VIRTUAL_POWER,
+            CONF_UNIQUE_ID: str(uuid.uuid4()),
+            CONF_ENTITY_ID: "switch.test",
+            CONF_MODE: CalculationStrategy.FIXED,
+            CONF_FIXED: {CONF_POWER: 10},
+            CONF_STANDBY_POWER: 2,
+        },
+    )
+
+    await set_states(hass, [("switch.test", STATE_OFF)])
+    assert_entity_state(hass, "sensor.test_power", "2.00")
+
+    standby_sensors = hass.data[DOMAIN][DATA_STANDBY_POWER_SENSORS]
+    assert standby_sensors.get("sensor.test_power") == Decimal(2)
+
+    await hass.config_entries.async_unload(entry.entry_id)
+
+    assert "sensor.test_power" not in standby_sensors
 
 
 async def test_standby_power_invalid_template(hass: HomeAssistant) -> None:
