@@ -4,6 +4,10 @@ name: OSV scan
 # projects, and the npm lockfiles) against the OSV database. Findings land in
 # Security > Code scanning so they can be triaged and dismissed there, rather
 # than turning into a recurring red cross on an unfixable upstream advisory.
+#
+# Also runs on pull requests that touch a lockfile, since dependency-review.yml
+# only checks GitHub's own advisory database (GHSA), which lags OSV for some
+# advisories.
 on:
   workflow_dispatch:
   schedule:
@@ -11,6 +15,11 @@ on:
   push:
     branches:
       - master
+    paths:
+      - '**/package-lock.json'
+      - '**/uv.lock'
+      - '.github/workflows/osv-scanner.yml'
+  pull_request:
     paths:
       - '**/package-lock.json'
       - '**/uv.lock'
