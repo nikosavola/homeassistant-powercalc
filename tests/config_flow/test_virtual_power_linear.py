@@ -63,6 +63,26 @@ async def test_calibrate_list(hass: HomeAssistant) -> None:
     assert result["type"] == data_entry_flow.FlowResultType.CREATE_ENTRY
 
 
+async def test_calibrate_list_single_point_error(hass: HomeAssistant) -> None:
+    """A calibrate table with only a single point must be rejected at setup.
+
+    See https://github.com/bramstroker/homeassistant-powercalc/issues/3
+    """
+    result = await goto_virtual_power_strategy_step(hass, CalculationStrategy.LINEAR)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {
+            CONF_CALIBRATE: [
+                {CONF_VALUE: 1, CONF_POWER: 10},
+            ],
+        },
+    )
+
+    assert result["errors"]
+    assert result["errors"]["base"] == "linear_calibrate_insufficient_points"
+    assert result["type"] == data_entry_flow.FlowResultType.FORM
+
+
 async def test_create_linear_sensor_error_mandatory_fields(hass: HomeAssistant) -> None:
     result = await goto_virtual_power_strategy_step(hass, CalculationStrategy.LINEAR)
     result = await hass.config_entries.flow.async_configure(

@@ -107,6 +107,12 @@ class LinearStrategy(PowerCalculationStrategyInterface):
         value_range = max_value - min_value
         power_range = max_power - min_power
 
+        if value_range == 0:
+            # Defensive guard: a calibration table (or an otherwise pinned min/max)
+            # spanning zero value range would cause a ZeroDivisionError below.
+            # Validation should prevent this, but fall back to min_power instead of crashing.
+            return Decimal(min_power)
+
         gamma_curve = self._config.get(CONF_GAMMA_CURVE) or 1
 
         relative_value = (value - min_value) / value_range
@@ -127,15 +133,26 @@ class LinearStrategy(PowerCalculationStrategyInterface):
         """Get closest higher value from calibration table."""
         return max(self._calibration or (), key=lambda v: (v[0] > value, value - v[0]))
 
+    def get_normalized_calibrate_list(self) -> list[str] | None:
+        """Normalize the CONF_CALIBRATE config option into a list of "value -> power" strings.
+
+        The calibrate option can be supplied as a list of strings, a dict, or a list of dicts
+        (depending on whether it was configured via YAML or the config flow). This resolves
+        those variants into a single flat format used both for validation and for building
+        the actual calibration table.
+        """
+        calibrate = self._config.get(CONF_CALIBRATE)
+        if isinstance(calibrate, dict):
+            return [f"{key} -> {value}" for key, value in calibrate.items()]
+        if isinstance(calibrate, list) and calibrate and isinstance(calibrate[0], dict):
+            return [f"{item[CONF_VALUE]} -> {item[CONF_POWER]}" for item in calibrate]
+        return calibrate
+
     def create_calibrate_list(self) -> list[tuple[int, float]]:
         """Build a table of calibration values."""
         calibration_list: list[tuple[int, float]] = []
 
-        calibrate = self._config.get(CONF_CALIBRATE)
-        if isinstance(calibrate, dict):
-            calibrate = [f"{key} -> {value}" for key, value in calibrate.items()]
-        elif isinstance(calibrate, list) and calibrate and isinstance(calibrate[0], dict):
-            calibrate = [f"{item[CONF_VALUE]} -> {item[CONF_POWER]}" for item in calibrate]
+        calibrate = self.get_normalized_calibrate_list()
 
         if calibrate is None or len(calibrate) == 0:
             full_range = self.get_entity_value_range()
@@ -226,7 +243,8 @@ class LinearStrategy(PowerCalculationStrategyInterface):
 
     async def validate_config(self) -> None:
         """Validate correct setup of the strategy."""
-        if not self._config.get(CONF_CALIBRATE):
+        calibrate = self.get_normalized_calibrate_list()
+        if not calibrate:
             if self._source_entity.domain not in ALLOWED_DOMAINS:
                 raise StrategyConfigurationError(
                     "Entity domain not supported for linear mode. "
@@ -237,6 +255,13 @@ class LinearStrategy(PowerCalculationStrategyInterface):
                 raise StrategyConfigurationError(
                     "Linear strategy must have at least 'max power' or 'calibrate' defined",
                     "linear_mandatory",
+                )
+        else:
+            distinct_values = {line.split(" -> ")[0] for line in calibrate}
+            if len(distinct_values) < 2:
+                raise StrategyConfigurationError(
+                    "Linear strategy calibrate option must contain at least 2 distinct value points",
+                    "linear_calibrate_insufficient_points",
                 )
 
         min_power = self._config.get(CONF_MIN_POWER)

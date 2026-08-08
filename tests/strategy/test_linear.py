@@ -224,6 +224,50 @@ async def test_lower_value_than_calibration_table_defines(hass: HomeAssistant) -
     assert pytest.approx(float(await strategy.calculate(state)), 0.01) == 3.52
 
 
+async def test_validate_raises_exception_on_single_point_calibrate_table(
+    hass: HomeAssistant,
+) -> None:
+    """A calibrate table with a single (or all-identical) value point must be rejected at setup.
+
+    Without this the min/max calibration points would be identical, causing a
+    ZeroDivisionError in calculate() on every state change.
+    """
+    source_entity = create_source_entity("light.test", hass)
+    with pytest.raises(StrategyConfigurationError, match="at least 2 distinct value points"):
+        await _create_strategy_instance(hass, source_entity, {CONF_CALIBRATE: ["50 -> 5.5"]})
+
+
+async def test_validate_raises_exception_on_calibrate_table_with_duplicate_values(
+    hass: HomeAssistant,
+) -> None:
+    """Multiple calibrate entries sharing the same value point are effectively a single point."""
+    source_entity = create_source_entity("light.test", hass)
+    with pytest.raises(StrategyConfigurationError, match="at least 2 distinct value points"):
+        await _create_strategy_instance(
+            hass,
+            source_entity,
+            {CONF_CALIBRATE: ["50 -> 5.5", "50 -> 8"]},
+        )
+
+
+async def test_calculate_returns_min_power_when_value_range_is_zero(hass: HomeAssistant) -> None:
+    """Defensive guard: calculate() must not raise ZeroDivisionError when min/max value are equal.
+
+    This simulates a strategy that was somehow initialized with a zero-width calibration
+    range, bypassing validate_config(), to make sure the runtime guard in calculate() works.
+    """
+    strategy = LinearStrategy(
+        source_entity=create_source_entity("light.test", hass),
+        config={CONF_CALIBRATE: ["50 -> 5.5"]},
+        hass=hass,
+        standby_power=None,
+    )
+    await strategy.initialize()
+
+    state = State("light.test", STATE_ON, {ATTR_BRIGHTNESS: 50})
+    assert await strategy.calculate(state) == 5.5
+
+
 async def _create_strategy_instance(
     hass: HomeAssistant,
     source_entity: SourceEntity,
