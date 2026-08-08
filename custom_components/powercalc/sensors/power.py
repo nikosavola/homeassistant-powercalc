@@ -415,6 +415,13 @@ class VirtualPowerSensor(PowerSensor, SensorEntity):
         self._sensor_config = sensor_config
         self._track_entities: set[str] = set()
         self._sleep_power_timer: CALLBACK_TYPE | None = None
+        # Monotonically increasing sequence number used to detect and discard stale results from
+        # overlapping invocations of `_handle_source_entity_state_change`. Home Assistant does not
+        # serialize consecutive firings of the same state change listener, so if the source entity
+        # changes state twice in quick succession, two invocations of the handler can be in-flight
+        # concurrently. Without this guard, whichever invocation's `await` chain resolves last would
+        # win the final write to `self._power`, even if it was triggered by the older state change.
+        self._state_change_sequence = 0
         if entity_category:
             self._attr_entity_category = EntityCategory(entity_category)
         if not sensor_config.get(CONF_DISABLE_EXTENDED_ATTRIBUTES):
@@ -590,6 +597,14 @@ class VirtualPowerSensor(PowerSensor, SensorEntity):
         state: State | None,
     ) -> None:
         """Update power sensor based on new dependent entity state."""
+        # Claim the next sequence number synchronously, before any `await` below can suspend this
+        # invocation. If another (newer) invocation of this handler starts and finishes writing
+        # `self._power` while we are suspended, `self._state_change_sequence` will have moved past
+        # `sequence` by the time we are ready to write, and we discard our now-stale result instead
+        # of clobbering the newer value.
+        self._state_change_sequence += 1
+        sequence = self._state_change_sequence
+
         self._clear_standby_power()
         if self._sleep_power_timer:
             self._sleep_power_timer()
@@ -608,6 +623,13 @@ class VirtualPowerSensor(PowerSensor, SensorEntity):
 
         await self._switch_sub_profile_dynamically(state)
         power = await self.calculate_power(state)
+
+        if sequence != self._state_change_sequence:
+            _LOGGER.debug(
+                "%s: Discarding stale power calculation result, a newer state change was processed in the meantime",
+                trigger_entity_id,
+            )
+            return
 
         _LOGGER.debug(
             '%s: State changed to "%s". Power:%s',

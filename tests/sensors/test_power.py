@@ -1,6 +1,8 @@
+import asyncio
 from datetime import timedelta
 from decimal import Decimal
 import logging
+from unittest.mock import patch
 import uuid
 
 from homeassistant.components.light import (
@@ -31,7 +33,7 @@ from homeassistant.const import (
     STATE_UNKNOWN,
     EntityCategory,
 )
-from homeassistant.core import EVENT_HOMEASSISTANT_START, CoreState, HomeAssistant
+from homeassistant.core import EVENT_HOMEASSISTANT_START, CoreState, HomeAssistant, State
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.entity_registry import EntityRegistry
 from homeassistant.helpers.template import Template
@@ -67,6 +69,7 @@ from custom_components.powercalc.const import (
     CONF_SENSOR_TYPE,
     CONF_SLEEP_POWER,
     CONF_STANDBY_POWER,
+    CONF_STATES_POWER,
     CONF_UNAVAILABLE_POWER,
     DOMAIN,
     DUMMY_ENTITY_ID,
@@ -74,6 +77,7 @@ from custom_components.powercalc.const import (
     CalculationStrategy,
     SensorType,
 )
+from custom_components.powercalc.strategy.fixed import FixedStrategy
 from tests.common import (
     assert_entity_state,
     async_advance_time,
@@ -878,3 +882,43 @@ async def test_force_update_interval(hass: HomeAssistant) -> None:
         assert cur.state == prev.state
         assert cur.last_updated > prev.last_updated
         prev = cur
+
+
+async def test_overlapping_state_changes_final_power_reflects_newest_state(hass: HomeAssistant) -> None:
+    """An overlapping, slow-to-resolve calculation for an older state change must not clobber a newer one.
+
+    Home Assistant does not serialize consecutive firings of the same state change listener. When the
+    tracked source entity changes state twice in quick succession, two invocations of
+    `_handle_source_entity_state_change` can be in flight concurrently. The invocation for the older
+    state change is made to resolve its power calculation *after* the invocation for the newer state
+    change has already finished and written its result. The power sensor must keep reflecting the
+    newer state, not silently regress to the stale one.
+    """
+    await run_powercalc_setup(
+        hass,
+        {
+            CONF_ENTITY_ID: "sensor.test_source",
+            CONF_FIXED: {
+                CONF_STATES_POWER: {
+                    "state_old": 10,
+                    "state_new": 20,
+                },
+            },
+        },
+    )
+
+    original_calculate = FixedStrategy.calculate
+
+    async def slow_calculate(self: FixedStrategy, entity_state: State) -> Decimal | None:
+        if entity_state.state == "state_old":
+            # Simulate the calculation for the older state change taking a while, so it only
+            # resolves after the calculation for the newer state change has already completed.
+            await asyncio.sleep(0.1)
+        return await original_calculate(self, entity_state)
+
+    with patch.object(FixedStrategy, "calculate", slow_calculate):
+        hass.states.async_set("sensor.test_source", "state_old")
+        hass.states.async_set("sensor.test_source", "state_new")
+        await hass.async_block_till_done()
+
+    assert_entity_state(hass, "sensor.test_source_power", "20.00")
