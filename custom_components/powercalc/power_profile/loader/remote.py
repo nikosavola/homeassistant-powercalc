@@ -1,6 +1,7 @@
 import asyncio
 from collections.abc import Callable, Coroutine
 from functools import partial
+import hashlib
 import json
 from json import JSONDecodeError
 import logging
@@ -33,6 +34,29 @@ ENDPOINT_LIBRARY = f"{API_URL}/library"
 ENDPOINT_DOWNLOAD = f"{API_URL}/download"
 
 TIMEOUT_SECONDS = 30
+
+# Profile files are only ever fetched from this Github repository. Any download URL returned by
+# the download API that does not start with this prefix is refused, to guard against the download
+# API (or a party able to influence its responses) being used to make Home Assistant fetch
+# arbitrary/internal URLs (SSRF).
+TRUSTED_DOWNLOAD_URL_PREFIX = "https://raw.githubusercontent.com/bramstroker/homeassistant-powercalc/"
+
+# Maximum size, in bytes, accepted for a single response body (the download manifest, or an
+# individual profile file). Guards against unbounded memory usage if a malicious or misbehaving
+# server sends an excessively large or never-ending response.
+MAX_RESPONSE_SIZE = 10 * 1024 * 1024  # 10 MB
+
+
+async def _read_response_capped(resp: aiohttp.ClientResponse, description: str) -> bytes:
+    """Read a response body in chunks, aborting once MAX_RESPONSE_SIZE is exceeded."""
+    chunks: list[bytes] = []
+    total_size = 0
+    async for chunk in resp.content.iter_chunked(65536):
+        total_size += len(chunk)
+        if total_size > MAX_RESPONSE_SIZE:
+            raise ProfileDownloadError(f"{description} exceeds the maximum allowed size of {MAX_RESPONSE_SIZE} bytes")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 class LibraryModel(TypedDict):
@@ -462,6 +486,68 @@ class RemoteLoader(Loader):
                 _LOGGER.warning("Failed to download, retrying... (Attempt %d of %d)", retry_count + 1, max_retries)
         return None  # pragma: no cover
 
+    @staticmethod
+    def _validate_download_url(url: object) -> str:
+        """Ensure a per-file download URL is a string pointing at the trusted Github repository.
+
+        Guards against the download API (or a party able to influence its responses) being used to
+        make Home Assistant fetch arbitrary/internal URLs (SSRF).
+        """
+        if not isinstance(url, str) or not url.startswith(TRUSTED_DOWNLOAD_URL_PREFIX):
+            raise ProfileDownloadError(f"Refusing to download from untrusted URL: {url}")
+        return url
+
+    @staticmethod
+    def _verify_resource_integrity(resource: dict[str, Any], contents: bytes) -> None:
+        """Verify the integrity of a downloaded file, when the API advertises a digest for it.
+
+        The download manifest currently only carries `path` and `url` per resource (see
+        tests/power_profile/loader/test_remote.py), so there is no per-file digest in the wire
+        format today. `model_hash` is only ever used as a cache-busting query parameter for the
+        whole profile (it is not a content digest), so it cannot be used to validate individual
+        files either. If the API starts advertising a per-file digest under one of the keys below,
+        it is verified here; this is the strictest check possible without changing the wire format.
+        """
+        expected_hash = resource.get("sha256") or resource.get("hash")
+        if not expected_hash:
+            return
+        actual_hash = hashlib.sha256(contents).hexdigest()
+        if actual_hash != expected_hash:
+            raise ProfileDownloadError(f"Integrity check failed for downloaded file: {resource.get('path')}")
+
+    @staticmethod
+    def _save_profile_file(storage_path: str, directory: object, data: bytes) -> None:
+        """Save a downloaded profile file to storage_path/directory.
+
+        `directory` comes straight from the download manifest returned by the API, so it must not
+        be trusted blindly: resolve it and make sure it still lives inside `storage_path` before
+        writing anything, to guard against path traversal (e.g. `../../etc/passwd`) or an absolute
+        path escaping the profile's storage directory entirely.
+        """
+        resolved_storage_path = os.path.realpath(storage_path)
+        path = os.path.realpath(os.path.join(storage_path, str(directory)))
+        if os.path.commonpath([path, resolved_storage_path]) != resolved_storage_path:
+            raise ProfileDownloadError(f"Refusing to write profile file outside of storage directory: {directory}")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(data)
+
+    async def _download_resource(
+        self,
+        session: aiohttp.ClientSession,
+        resource: dict[str, Any],
+        storage_path: str,
+    ) -> None:
+        """Download, verify and save a single resource from the download manifest."""
+        url = self._validate_download_url(resource.get("url"))
+        async with session.get(url) as resp:
+            if resp.status != 200:
+                raise ProfileDownloadError(f"Failed to download github URL: {url}")
+            contents = await _read_response_capped(resp, f"File {resource.get('path')}")
+
+        self._verify_resource_integrity(resource, contents)
+        await self.hass.async_add_executor_job(self._save_profile_file, storage_path, resource.get("path"), contents)
+
     async def download_profile(self, manufacturer: str, model: str, storage_path: str, model_hash: str) -> None:
         """
         Download the profile from Github using the Powercalc download API
@@ -471,14 +557,6 @@ class RemoteLoader(Loader):
         _LOGGER.debug("Downloading profile: %s/%s from github", manufacturer, model)
 
         endpoint = f"{ENDPOINT_DOWNLOAD}/{manufacturer}/{model}"
-
-        def _save_file(data: bytes, directory: str) -> None:
-            """Save file from Github to local storage directory"""
-            path = os.path.join(storage_path, directory)
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, "wb") as f:
-                f.write(data)
-
         session = async_get_clientsession(self.hass)
 
         try:
@@ -486,19 +564,14 @@ class RemoteLoader(Loader):
                 async with session.get(endpoint, params={"hash": model_hash}) as resp:
                     if resp.status != 200:
                         raise ProfileDownloadError(f"Failed to download profile: {manufacturer}/{model}")
-                    resources = await resp.json()
+                    manifest = await _read_response_capped(resp, f"Download manifest for {manufacturer}/{model}")
+
+                resources = json.loads(manifest)
 
                 await self.hass.async_add_executor_job(lambda: os.makedirs(storage_path, exist_ok=True))
 
-                # Download the files
                 for resource in resources:
-                    url = resource.get("url")
-                    async with session.get(url) as resp:
-                        if resp.status != 200:
-                            raise ProfileDownloadError(f"Failed to download github URL: {url}")
-
-                        contents = await resp.read()
-                        await self.hass.async_add_executor_job(_save_file, contents, resource.get("path"))
+                    await self._download_resource(session, resource, storage_path)
         except (TimeoutError, aiohttp.ClientError) as e:
             raise ProfileDownloadError(f"Failed to download profile: {manufacturer}/{model}") from e
 

@@ -22,6 +22,7 @@ from custom_components.powercalc.power_profile.library import ModelInfo, Profile
 from custom_components.powercalc.power_profile.loader.remote import (
     ENDPOINT_DOWNLOAD,
     ENDPOINT_LIBRARY,
+    MAX_RESPONSE_SIZE,
     LibraryModel,
     RemoteLoader,
 )
@@ -806,3 +807,122 @@ async def test_min_version(hass: HomeAssistant, version: str, expect_model: bool
                 assert ("min_version", "Test profile") in models
             else:
                 assert ("min_version", "Test profile") not in models
+
+
+@pytest.mark.parametrize(
+    "malicious_path",
+    [
+        "../../../etc/passwd",
+        "/etc/passwd",
+    ],
+    ids=["relative_traversal", "absolute_path"],
+)
+async def test_download_rejects_path_traversal(
+    mock_aioresponse: aioresponses,
+    remote_loader: RemoteLoader,
+    malicious_path: str,
+) -> None:
+    """A malicious `path` in the download manifest must not escape the storage directory."""
+    manufacturer = "signify"
+    model = "LCA001"
+    trusted_url = "https://raw.githubusercontent.com/bramstroker/homeassistant-powercalc/master/profile_library/signify/LCA001/model.json"
+    remote_file = {"path": malicious_path, "url": trusted_url}
+
+    mock_aioresponse.get(
+        f"{ENDPOINT_DOWNLOAD}/{manufacturer}/{model}?hash=test_download",
+        status=200,
+        payload=[remote_file],
+        repeat=True,
+    )
+    mock_aioresponse.get(trusted_url, status=200, body=b"malicious content", repeat=True)
+
+    storage_dir = get_test_profile_dir("download_path_traversal")
+    with pytest.raises(ProfileDownloadError):
+        await remote_loader.download_profile(manufacturer, model, storage_dir, "test_download")
+
+
+async def test_download_rejects_untrusted_url(
+    mock_aioresponse: aioresponses,
+    remote_loader: RemoteLoader,
+) -> None:
+    """A download URL outside of the trusted Github repository must be refused (SSRF guard)."""
+    manufacturer = "signify"
+    model = "LCA001"
+    remote_file = {"path": "model.json", "url": "https://evil.example.com/model.json"}
+
+    mock_aioresponse.get(
+        f"{ENDPOINT_DOWNLOAD}/{manufacturer}/{model}?hash=test_download",
+        status=200,
+        payload=[remote_file],
+        repeat=True,
+    )
+
+    storage_dir = get_test_profile_dir("download_untrusted_url")
+    with pytest.raises(ProfileDownloadError):
+        await remote_loader.download_profile(manufacturer, model, storage_dir, "test_download")
+
+
+async def test_download_rejects_oversized_manifest(
+    mock_aioresponse: aioresponses,
+    remote_loader: RemoteLoader,
+) -> None:
+    """An oversized download manifest response must be rejected before it is parsed."""
+    manufacturer = "signify"
+    model = "LCA001"
+
+    mock_aioresponse.get(
+        f"{ENDPOINT_DOWNLOAD}/{manufacturer}/{model}?hash=test_download",
+        status=200,
+        body=b"a" * (MAX_RESPONSE_SIZE + 1),
+        repeat=True,
+    )
+
+    storage_dir = get_test_profile_dir("download_oversized_manifest")
+    with pytest.raises(ProfileDownloadError):
+        await remote_loader.download_profile(manufacturer, model, storage_dir, "test_download")
+
+
+async def test_download_rejects_oversized_file(
+    mock_aioresponse: aioresponses,
+    remote_loader: RemoteLoader,
+) -> None:
+    """An oversized individual profile file response must be rejected."""
+    manufacturer = "signify"
+    model = "LCA001"
+    trusted_url = "https://raw.githubusercontent.com/bramstroker/homeassistant-powercalc/master/profile_library/signify/LCA001/model.json"
+    remote_file = {"path": "model.json", "url": trusted_url}
+
+    mock_aioresponse.get(
+        f"{ENDPOINT_DOWNLOAD}/{manufacturer}/{model}?hash=test_download",
+        status=200,
+        payload=[remote_file],
+        repeat=True,
+    )
+    mock_aioresponse.get(trusted_url, status=200, body=b"a" * (MAX_RESPONSE_SIZE + 1), repeat=True)
+
+    storage_dir = get_test_profile_dir("download_oversized_file")
+    with pytest.raises(ProfileDownloadError):
+        await remote_loader.download_profile(manufacturer, model, storage_dir, "test_download")
+
+
+async def test_download_rejects_integrity_mismatch(
+    mock_aioresponse: aioresponses,
+    remote_loader: RemoteLoader,
+) -> None:
+    """A per-file digest advertised by the API that does not match the downloaded content must be rejected."""
+    manufacturer = "signify"
+    model = "LCA001"
+    trusted_url = "https://raw.githubusercontent.com/bramstroker/homeassistant-powercalc/master/profile_library/signify/LCA001/model.json"
+    remote_file = {"path": "model.json", "url": trusted_url, "sha256": "0" * 64}
+
+    mock_aioresponse.get(
+        f"{ENDPOINT_DOWNLOAD}/{manufacturer}/{model}?hash=test_download",
+        status=200,
+        payload=[remote_file],
+        repeat=True,
+    )
+    mock_aioresponse.get(trusted_url, status=200, body=b"actual file contents", repeat=True)
+
+    storage_dir = get_test_profile_dir("download_integrity_mismatch")
+    with pytest.raises(ProfileDownloadError):
+        await remote_loader.download_profile(manufacturer, model, storage_dir, "test_download")
