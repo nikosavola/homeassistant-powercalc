@@ -2,6 +2,8 @@ name: "Pull Request Labeler"
 on:
   - pull_request_target
 
+permissions: {}
+
 concurrency:
   # Only the labels from the latest push to a pull request are interesting.
   group: ${{ github.workflow }}-${{ github.event.pull_request.number }}

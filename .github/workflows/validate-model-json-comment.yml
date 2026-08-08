@@ -1,6 +1,8 @@
 name: Comment on model.json validation
 
-on:
+# This workflow intentionally uses workflow_run to keep untrusted PR jobs
+# read-only, then perform privileged PR commenting from trusted workflow code.
+on: # zizmor: ignore[dangerous-triggers]
   workflow_run:
     workflows: [Validate model.json]
     types:

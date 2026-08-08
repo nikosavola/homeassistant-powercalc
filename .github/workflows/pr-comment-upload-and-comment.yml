@@ -1,6 +1,8 @@
 name: Comment with PR plots
 
-on:
+# This workflow intentionally uses workflow_run to keep untrusted PR jobs
+# read-only, then perform privileged PR commenting from trusted workflow code.
+on: # zizmor: ignore[dangerous-triggers]
   workflow_run:
     workflows: [Generate PR plots]
     types:
@@ -76,13 +78,15 @@ jobs:
       - name: Build PR message
         if: steps.artifact.outputs.exists == 'true'
         id: build-pr-message
+        env:
+          IMGUR_URLS: ${{ join(fromJSON(steps.imgur_step.outputs.imgur_urls), ' ') }}
         run: |
           {
             echo 'PR_MESSAGE<<EOF'
             echo "Thank you for submitting Powercalc measurements!"
             echo -e "Here are visualizations of the contributed profile data.\n"
           } >> "$GITHUB_OUTPUT"
-          for url in ${{ join(fromJSON(steps.imgur_step.outputs.imgur_urls), ' ') }}
+          for url in $IMGUR_URLS
           do
             echo "![Image](${url})" >> "$GITHUB_OUTPUT"
           done
