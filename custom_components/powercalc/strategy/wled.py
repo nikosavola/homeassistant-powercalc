@@ -81,7 +81,18 @@ class WledStrategy(PowerCalculationStrategyInterface):
             self._voltage,
             self._power_factor,
         )
-        power = float(current_state.state) / 1000 * self._voltage * self._power_factor
+        try:
+            current = float(current_state.state)
+        except (TypeError, ValueError):
+            _LOGGER.warning(
+                "%s: Could not convert state of estimated current entity %s to a number: %s",
+                self._light_entity.entity_id,
+                self._estimated_current_entity,
+                current_state.state,
+            )
+            return None
+
+        power = current / 1000 * self._voltage * self._power_factor
         return evaluate_to_decimal(power)
 
     async def find_estimated_current_entity(self) -> str:

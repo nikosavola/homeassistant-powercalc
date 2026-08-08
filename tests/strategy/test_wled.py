@@ -263,3 +263,45 @@ async def test_estimated_current_sensor_unavailable(hass: HomeAssistant, caplog:
     assert "light.test: Estimated current entity sensor.test_current is not available" in caplog.text
 
     assert_entity_state(hass, "sensor.test_power", STATE_UNAVAILABLE)
+
+
+async def test_estimated_current_sensor_non_numeric_state(
+    hass: HomeAssistant,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test that a warning is logged and None is returned when estimated current sensor has a non-numeric state."""
+
+    caplog.set_level(logging.WARNING)
+
+    mock_device_with_entities(hass, "light.test")
+    await set_states(hass, [("light.test", STATE_ON)])
+    light_source_entity = create_source_entity("light.test", hass)
+
+    estimated_current_entity = test_sensor_platform.MockSensor(
+        name="test_estimated_current",
+        native_value="garbage",
+        unique_id="abc",
+    )
+
+    setup_test_component_platform(hass, sensor.DOMAIN, [estimated_current_entity])
+
+    assert await async_setup_component(
+        hass,
+        sensor.DOMAIN,
+        {sensor.DOMAIN: {CONF_PLATFORM: "test"}},
+    )
+
+    strategy = WledStrategy(
+        config={CONF_VOLTAGE: 5, CONF_POWER_FACTOR: 0.9},
+        light_entity=light_source_entity,
+        hass=hass,
+        standby_power=0.1,
+    )
+    await strategy.validate_config()
+
+    state = State("sensor.test_estimated_current", "garbage")
+    assert await strategy.calculate(state) is None
+    assert (
+        "light.test: Could not convert state of estimated current entity "
+        "sensor.test_estimated_current to a number" in caplog.text
+    )
